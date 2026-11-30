@@ -1,0 +1,11 @@
+# Build outputs and local binaries
+build/
+dist/
+*.efi
+*.EFI
+*.log
+*.tar.gz
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+# Multi-GPU mixed-slot example:
+#   - Default for all 10DE:20C2 cards: 80 GiB + Full Speed + PCIe Gen4
+#   - Override a specific card (by ECID from \EFI\CMPPREBOOT\probe.log) seated in a Gen3-only slot
+version=1
+scope=all
+device=0x20c2
+initialize=0x1
+pcie=0x4
+---
+# Replace with your card's 24-hex-digit ECID from \EFI\CMPPREBOOT\probe.log
+# ecid=0x000000000000000000000001
+# device=0x20c2
+# pcie=0x3

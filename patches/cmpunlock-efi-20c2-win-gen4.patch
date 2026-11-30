@@ -1,0 +1,435 @@
+diff --git a/efi/booter.c b/efi/booter.c
+index 3b80fff..86da035 100644
+--- a/efi/booter.c
++++ b/efi/booter.c
+@@ -167,6 +167,16 @@ static void prepare_arena(struct boot_context *ctx, uint16_t device)
+     uint8_t *meta = data + META_OFFSET;
+     uint64_t address = ctx->arena.address;
+     uint64_t framebuffer = (device == 0x2082 ? UINT64_C(10) : UINT64_C(8)) << 30;
++    uint32_t lmr = 0;
++    if (read_control(ctx, 0x00100ce0u, &lmr) == CMP_BOOTER_OK && (lmr & 0x3f0u)) {
++        uint64_t mag = (uint64_t)((lmr >> 4) & 0x3fu);
++        uint32_t scale = lmr & 0xfu;
++        if (scale <= 12u) {
++            uint64_t detected = mag << (scale + 20u);
++            if (detected >= (UINT64_C(1) << 30))
++                framebuffer = detected;
++        }
++    }
+     size_t i;
+     for (i = 0; i < CMP_BOOTER_ARENA_SIZE; i++) data[i] = 0;
+     put64(data, RADIX_OFFSET, address + RADIX_OFFSET + 0x1000);
+diff --git a/efi/config.c b/efi/config.c
+index 30cc95d..7411c60 100644
+--- a/efi/config.c
++++ b/efi/config.c
+@@ -156,7 +156,7 @@ static int parse_record(const char *data, size_t size, cmp_config *out, int inhe
+             parsed.pcie_generation = (uint32_t)number;
+         } else if (matches(data + start, key_end - start, "initialize")) {
+             if ((parsed.options_present & CMP_CONFIG_INITIALIZE) ||
+-                hex_value(value, value_size, 1, &number))
++                hex_value(value, value_size, 2, &number))
+                 goto invalid;
+             parsed.initialize = (uint32_t)number;
+             parsed.options_present |= CMP_CONFIG_INITIALIZE;
+diff --git a/efi/fuses.c b/efi/fuses.c
+index a496a18..6e25549 100644
+--- a/efi/fuses.c
++++ b/efi/fuses.c
+@@ -135,7 +135,7 @@ int cmp_apply_fuses(const cmp_config *config, const cmp_io *io)
+ 
+     if (config == NULL)
+         return CMP_FUSES_UNSUPPORTED;
+-    if (config->present == 0 && !config->initialize)
++    if (config->present == 0)
+         return CMP_FUSES_OK;
+     if (config->present & ~CMP_PREBOOT_FIELDS)
+         return CMP_FUSES_UNSUPPORTED;
+diff --git a/efi/handoff.c b/efi/handoff.c
+index a5bd46b..7557bb5 100644
+--- a/efi/handoff.c
++++ b/efi/handoff.c
+@@ -295,6 +295,24 @@ EFI_STATUS cmp_handoff_arm(cmp_handoff_log log)
+     if (!path) return EFI_OUT_OF_RESOURCES;
+     status = load_image(path, boot_config.options, boot_config.options_bytes);
+     FreePool(path);
++    if (EFI_ERROR(status)) {
++        EFI_HANDLE *handles = NULL;
++        UINTN count = 0, i;
++        if (!EFI_ERROR(LibLocateHandle(ByProtocol, &fs_guid, NULL, &count, &handles))) {
++            for (i = 0; i < count; ++i) {
++                if (handles[i] == esp) continue;
++                path = FileDevicePath(handles[i], (CHAR16 *)boot_config.loader);
++                if (!path) continue;
++                status = load_image(path, boot_config.options, boot_config.options_bytes);
++                FreePool(path);
++                if (!EFI_ERROR(status)) {
++                    log(L"HANDOFF resolved loader on alternate ESP handle\r\n");
++                    break;
++                }
++            }
++            if (handles) FreePool(handles);
++        }
++    }
+     return status;
+ }
+ 
+diff --git a/efi/initialize.c b/efi/initialize.c
+index 24a3158..7b4bd14 100644
+--- a/efi/initialize.c
++++ b/efi/initialize.c
+@@ -238,22 +238,40 @@ static int initialize_topology(const cmp_config *config, const cmp_gpu_io *io)
+ 
+ int cmp_initialize_memory(const cmp_config *config, const cmp_gpu_io *io)
+ {
+-    uint32_t cfg1, lmr, disabled;
+-    unsigned station;
++    uint32_t cfg1, lmr, disabled, gpc_dis;
++    unsigned station, g;
+     if (!config)
+         return CMP_INITIALIZE_UNSUPPORTED;
+     if (!config->initialize)
+         return CMP_INITIALIZE_OK;
+-    if (config->initialize != 1)
++    if (config->initialize != 1 && config->initialize != 2)
+         return CMP_INITIALIZE_UNSUPPORTED;
+     if (!io || !io->mmio.read || !io->mmio.write || !io->stall_us)
+         return CMP_INITIALIZE_IO_ERROR;
+-    cfg1 = 0x02669000U;
+-    lmr = 0x28aU;
++    TRY(speed_select(io));
++    /* Apply SM-RECONFIG override (0x820a40 + g*4 <- 0xff) for 0x20c2 OTP cards (up to 128 SM) */
++    if (config->device == 0x20c2U &&
++        read_register(io, 0x00820350U, &gpc_dis) == CMP_INITIALIZE_OK &&
++        (gpc_dis & ~0xffU) == 0 && gpc_dis != 0xffU) {
++        for (g = 0; g < 8; ++g) {
++            if (gpc_dis & (1U << g))
++                continue;
++            (void)write_register(io, 0x00820a40U + g * 4U, 0xffU);
++        }
++    }
++    /* initialize=0x2: SS0/SS1 + SM-RECONFIG only (keep cold VRAM geometry for isolated test) */
++    if (config->initialize == 2)
++        return CMP_INITIALIZE_OK;
++    if (config->device == 0x20c2U) {
++        cfg1 = 0x02779000U;
++        lmr = 0x28bU;
++    } else {
++        cfg1 = 0x02669000U;
++        lmr = 0x28aU;
++    }
+     TRY(read_register(io, 0x00820368U, &disabled));
+     if ((disabled & ~0xffffffU) || disabled == 0xffffffU)
+         return CMP_INITIALIZE_VERIFY_FAILED;
+-    TRY(speed_select(io));
+     TRY(write_checked(io, 0x009a0204U, cfg1, 0xffffffffU));
+     for (station = 0; station < 24; ++station) {
+         uint32_t value, address = 0x00900204U + station * 0x4000U;
+@@ -272,7 +290,7 @@ int cmp_initialize_topology(const cmp_config *config, const cmp_gpu_io *io)
+         return CMP_INITIALIZE_UNSUPPORTED;
+     if (!config->initialize)
+         return CMP_INITIALIZE_OK;
+-    if (config->initialize != 1)
++    if (config->initialize != 1 && config->initialize != 2)
+         return CMP_INITIALIZE_UNSUPPORTED;
+     if (!io || !io->mmio.read || !io->mmio.write || !io->stall_us)
+         return CMP_INITIALIZE_IO_ERROR;
+diff --git a/efi/main.c b/efi/main.c
+index 0e5f5bf..b1e5b54 100644
+--- a/efi/main.c
++++ b/efi/main.c
+@@ -292,8 +292,15 @@ static EFI_STATUS apply_config(EFI_PCI_IO *pci, UINT16 device, UINT32 high, UINT
+         if (EFI_ERROR(status)) return status;
+     }
+     if (requested.pcie_generation) {
+-        requested.present |= 1U << CMP_FIELD_GEN3;
+-        requested.values[CMP_FIELD_GEN3] = 0;
++        uint32_t dsov_val = 0, gen3_dis = 1, gen3_boot = 1;
++        int otp_gen3_ready =
++            (fuse_read(pci, 0x00820084u, &dsov_val) == 0 && (dsov_val & 1u) != 0 &&
++             fuse_read(pci, 0x00820250u, &gen3_dis) == 0 && (gen3_dis & 1u) == 0 &&
++             fuse_read(pci, 0x00820580u, &gen3_boot) == 0 && (gen3_boot & 1u) == 0);
++        if (!otp_gen3_ready) {
++            requested.present |= 1U << CMP_FIELD_GEN3;
++            requested.values[CMP_FIELD_GEN3] = 0;
++        }
+     }
+     if (requested.present || needs_booter) {
+         cmp_recovery_io recovery = { io, recovery_pci_read, recovery_pci_write, recovery_stall };
+diff --git a/efi/pcie.c b/efi/pcie.c
+index 3d7d019..985a181 100644
+--- a/efi/pcie.c
++++ b/efi/pcie.c
+@@ -9,14 +9,14 @@
+ enum register_index {
+     OPT, MISC, CYA, LINK_CONFIG, LINK_CONTROL2, HIERARCHY,
+     SAFE_TIMING, XP3G_VAL0, XP3G_OVR0, XP3G_VAL3, XP3G_OVR3, VSEC_DEVICE,
+-    GEN4_RESTRICTION, GEN4_ENABLE, REGISTER_COUNT
++    GEN4_RESTRICTION, GEN4_ENABLE, PHY_CE4, PHY_CE0, REGISTER_COUNT
+ };
+ 
+ static const uint32_t offsets[REGISTER_COUNT] = {
+     0x0082057cu, 0x0008841cu, 0x0008c2c0u, 0x0008c040u,
+     0x0008c1c0u, 0x00088610u, 0x0008b8c0u,
+     0x0008e120u, 0x0008e110u, 0x0008e12cu, 0x0008e11cu, 0x0008860cu,
+-    0x00820520u, 0x00088708u
++    0x00820520u, 0x00088708u, 0x00088ce4u, 0x00088ce0u
+ };
+ 
+ struct train_plan {
+@@ -27,10 +27,13 @@ struct train_plan {
+     uint32_t tls_offset[2];
+     uint32_t tls_saved[2];
+     unsigned int tls_touched[2];
++    uint32_t upstream_lnkctl_offset;
++    uint32_t upstream_lnksta_offset;
+     unsigned int restore_order[REGISTER_COUNT + 2];
+     unsigned int restore_count;
+     unsigned int original_speed;
+     unsigned int original_width;
++    int otp_mode;
+ };
+ 
+ static int mmio_read(const cmp_recovery_io *io, uint32_t offset,
+@@ -148,7 +151,10 @@ static int set_tls(struct train_plan *plan, unsigned int side, uint32_t target,
+     if (result != CMP_PCIE_OK)
+         return result;
+     /* Link Status 2 shares this DWORD; zero avoids clearing its W1C status. */
+-    current = (current & 0xfff0u) | (target & 0xfu);
++    if (rollback)
++        current = (current & ~0x002fu) | (target & 0x002fu);
++    else
++        current = (current & 0xfff0u) | (target & 0xfu);
+     if (!plan->tls_touched[side])
+         plan->restore_order[plan->restore_count++] = REGISTER_COUNT + side;
+     plan->tls_touched[side] = 1;
+@@ -164,6 +170,34 @@ static int set_tls(struct train_plan *plan, unsigned int side, uint32_t target,
+     return (actual & 0xffffu) == current ? CMP_PCIE_OK : CMP_PCIE_VERIFY_FAILED;
+ }
+ 
++static int set_hasd(struct train_plan *plan, unsigned int side, int enable)
++{
++    const cmp_recovery_io *io = side == 0 ? plan->endpoint : plan->upstream;
++    uint32_t current, desired, actual;
++    int written, result;
++    result = read_tls(plan, side, &current);
++    if (result != CMP_PCIE_OK)
++        return result;
++    desired = (current & 0xffffu);
++    if (enable)
++        desired |= 0x0020u;
++    else
++        desired = (desired & ~0x0020u) | (plan->tls_saved[side] & 0x0020u);
++    if (!plan->tls_touched[side])
++        plan->restore_order[plan->restore_count++] = REGISTER_COUNT + side;
++    plan->tls_touched[side] = 1;
++    if (side == 0)
++        written = io->mmio.write(io->mmio.context, NATIVE_LINK_CONTROL2, desired);
++    else
++        written = io->pci_write(io->mmio.context, plan->tls_offset[side], 16, desired);
++    result = read_tls(plan, side, &actual);
++    if (side == 0 && io->mmio.trace != NULL)
++        io->mmio.trace(io->mmio.context, NATIVE_LINK_CONTROL2, desired, actual, 0);
++    if (written != 0 || result != CMP_PCIE_OK)
++        return CMP_PCIE_IO_ERROR;
++    return (actual & 0xffffu) == desired ? CMP_PCIE_OK : CMP_PCIE_VERIFY_FAILED;
++}
++
+ static int ensure_upstream_tls(struct train_plan *plan, unsigned int speed,
+                                int rollback)
+ {
+@@ -251,6 +285,29 @@ static int change_speed(struct train_plan *plan, unsigned int speed, int rollbac
+     return restored == CMP_PCIE_OK ? result : restored;
+ }
+ 
++static int retrain_upstream(struct train_plan *plan, unsigned int speed)
++{
++    uint32_t lnkctl = 0, lnksta = 0;
++    unsigned int remaining = TRAIN_POLLS;
++    if (pci_read(plan->upstream, plan->upstream_lnkctl_offset, 16, &lnkctl) != CMP_PCIE_OK)
++        return CMP_PCIE_IO_ERROR;
++    if (plan->upstream->pci_write(plan->upstream->mmio.context,
++                                  plan->upstream_lnkctl_offset, 16,
++                                  (lnkctl & 0xffffu) | 0x0020u) != 0)
++        return CMP_PCIE_IO_ERROR;
++    /* Poll upstream Link Training bit (bit 11) before touching endpoint BAR0. */
++    for (remaining = 300; remaining > 0; --remaining) {
++        plan->endpoint->stall_us(plan->endpoint->mmio.context, 10000);
++        if (pci_read(plan->upstream, plan->upstream_lnksta_offset, 16, &lnksta) != CMP_PCIE_OK)
++            return CMP_PCIE_IO_ERROR;
++        if (!(lnksta & BIT(11)))
++            break;
++    }
++    plan->endpoint->stall_us(plan->endpoint->mmio.context, 200000);
++    remaining = TRAIN_POLLS;
++    return wait_link(plan, speed, &remaining, 0);
++}
++
+ static int prepare(struct train_plan *plan, unsigned int generation)
+ {
+     uint32_t value, cap[2];
+@@ -260,14 +317,28 @@ static int prepare(struct train_plan *plan, unsigned int generation)
+         return CMP_PCIE_IO_ERROR;
+     if ((value & 0xffu) != 0xffu)
+         return CMP_PCIE_UNSUPPORTED;
+-    if (mmio_read(plan->endpoint, 0x00820040u, &value) != 0)
+-        return CMP_PCIE_IO_ERROR;
+-    if (!(value & BIT(0)))
+-        return CMP_PCIE_UNSUPPORTED;
+     if (mmio_read(plan->endpoint, 0x00820084u, &value) != 0)
+         return CMP_PCIE_IO_ERROR;
+-    if (value & BIT(0))
+-        return CMP_PCIE_UNSUPPORTED;
++    if (value & BIT(0)) {
++        /* OTP-burned 8GB card (DSOV=1): verify Gen2/3/4 fuses are permanently cleared in OTP */
++        uint32_t gen23_dis = 1, magic_d = BIT(25);
++        if (mmio_read(plan->endpoint, offsets[OPT], &gen23_dis) != 0)
++            return CMP_PCIE_IO_ERROR;
++        if (gen23_dis != 0)
++            return CMP_PCIE_UNSUPPORTED;
++        if (generation == 4) {
++            if (mmio_read(plan->endpoint, offsets[GEN4_RESTRICTION], &magic_d) != 0)
++                return CMP_PCIE_IO_ERROR;
++            if (magic_d & BIT(25))
++                return CMP_PCIE_UNSUPPORTED;
++        }
++        plan->otp_mode = 1;
++    } else {
++        if (mmio_read(plan->endpoint, 0x00820040u, &value) != 0)
++            return CMP_PCIE_IO_ERROR;
++        if (!(value & BIT(0)))
++            return CMP_PCIE_UNSUPPORTED;
++    }
+     result = find_pcie(plan->endpoint, 0, &cap[0]);
+     if (result != CMP_PCIE_OK)
+         return result;
+@@ -288,11 +359,15 @@ static int prepare(struct train_plan *plan, unsigned int generation)
+     for (i = 0; i < REGISTER_COUNT; ++i) {
+         if (generation != 4 && i >= GEN4_RESTRICTION)
+             continue;
++        if (plan->otp_mode && i == GEN4_ENABLE)
++            continue;
+         if (mmio_read(plan->endpoint, offsets[i], &plan->saved[i]) != 0)
+             return CMP_PCIE_IO_ERROR;
+     }
+     if (plan->saved[LINK_CONFIG] & 0x1fu)
+         return CMP_PCIE_UNSUPPORTED;
++    plan->upstream_lnkctl_offset = cap[1] + 0x10u;
++    plan->upstream_lnksta_offset = cap[1] + 0x12u;
+     for (i = 0; i < 2; ++i) {
+         plan->tls_offset[i] = i == 0 ? NATIVE_LINK_CONTROL2 : cap[i] + 0x30u;
+         if (read_tls(plan, i, &plan->tls_saved[i]) != CMP_PCIE_OK)
+@@ -423,7 +498,7 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
+     result = prepare(&plan, generation);
+     if (result != CMP_PCIE_OK)
+         return result;
+-    result = update(&plan, OPT, BIT(0), 0, 0);
++    result = plan.otp_mode ? CMP_PCIE_OK : update(&plan, OPT, BIT(0), 0, 0);
+     if (result == CMP_PCIE_OK)
+         result = update(&plan, XP3G_VAL0, UINT32_MAX, 0, 0);
+     if (result == CMP_PCIE_OK)
+@@ -434,7 +509,7 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
+         result = update(&plan, XP3G_OVR3, UINT32_MAX, 4, 0);
+     if (result == CMP_PCIE_OK)
+         result = update(&plan, VSEC_DEVICE, BIT(0), BIT(0), 0);
+-    if (generation == 4) {
++    if (generation == 4 && !plan.otp_mode) {
+         if (result == CMP_PCIE_OK)
+             result = update(&plan, GEN4_RESTRICTION, BIT(25), BIT(25), 0);
+         if (result == CMP_PCIE_OK)
+@@ -447,22 +522,79 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
+             result = change_speed(&plan, stage, 0);
+     }
+     if (generation == 4) {
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, GEN4_RESTRICTION, BIT(25), 0, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, GEN4_ENABLE, BIT(21), BIT(21), 0);
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, CYA, BIT(0) | BIT(2) | BIT(3) | BIT(13) | BIT(23), 0, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, LINK_CONFIG, 3u << 18, 0, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, LINK_CONTROL2, 0xfu << 16, 4u << 16, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = set_tls(&plan, 0, 4, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = ensure_upstream_tls(&plan, 4, 0);
+-        if (result == CMP_PCIE_OK)
+-            result = change_speed(&plan, 4, 0);
++        if (plan.otp_mode) {
++            /* Proven GA100 8GB OTP E1 7-write PHY init (single aligned 32-bit stores + HASD + quiet window) */
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, HIERARCHY, 0x1001u, 0x1001u, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, MISC,
++                                BIT(11) | BIT(12) | BIT(13) | BIT(14) | BIT(30) | BIT(31),
++                                BIT(11) | BIT(13), 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, CYA, BIT(0) | BIT(2) | BIT(3) | BIT(13) | BIT(23), 0, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, PHY_CE4, 0xffu, 0x14u, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, PHY_CE0, 0x3fu, 0x06u, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, LINK_CONTROL2, 0xfu << 16, 4u << 16, 0);
++            if (result == CMP_PCIE_OK) {
++                /* Write 7 (LINK_CONFIG_0): set HASD on both ends, single 32-bit store, quiet settle, check upstream first */
++                uint32_t cur_cfg = 0, new_cfg = 0, up_sta = 0, back_cfg = 0;
++                result = mmio_read(plan.endpoint, offsets[LINK_CONFIG], &cur_cfg);
++                if (result == CMP_PCIE_OK)
++                    result = set_hasd(&plan, 1, 1);
++                if (result == CMP_PCIE_OK)
++                    result = set_hasd(&plan, 0, 1);
++                if (result == CMP_PCIE_OK) {
++                    new_cfg = cur_cfg & ~((3u << 18) | 0x1fu);
++                    if (plan.touched[LINK_CONFIG] == 0)
++                        plan.restore_order[plan.restore_count++] = LINK_CONFIG;
++                    plan.touched[LINK_CONFIG] |= (3u << 18);
++                    if (plan.endpoint->mmio.write(plan.endpoint->mmio.context,
++                                                  offsets[LINK_CONFIG], new_cfg) != 0) {
++                        result = CMP_PCIE_IO_ERROR;
++                    } else {
++                        /* 1 s quiet window with zero BAR0 access before checking upstream port first */
++                        plan.endpoint->stall_us(plan.endpoint->mmio.context, 1000000);
++                        if (pci_read(plan.upstream, plan.upstream_lnksta_offset, 16, &up_sta) != CMP_PCIE_OK ||
++                            (up_sta & 0xfu) != 3u) {
++                            result = CMP_PCIE_IO_ERROR;
++                        } else {
++                            result = mmio_read(plan.endpoint, offsets[LINK_CONFIG], &back_cfg);
++                            if (plan.endpoint->mmio.trace != NULL)
++                                plan.endpoint->mmio.trace(plan.endpoint->mmio.context,
++                                                          offsets[LINK_CONFIG], new_cfg, back_cfg, 0);
++                            if (result == CMP_PCIE_OK && ((back_cfg ^ new_cfg) & ~0x1fu) != 0)
++                                result = CMP_PCIE_VERIFY_FAILED;
++                        }
++                    }
++                }
++            }
++            if (result == CMP_PCIE_OK)
++                result = set_tls(&plan, 0, 4, 0);
++            if (result == CMP_PCIE_OK)
++                result = ensure_upstream_tls(&plan, 4, 0);
++            if (result == CMP_PCIE_OK)
++                result = retrain_upstream(&plan, 4);
++        } else {
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, GEN4_RESTRICTION, BIT(25), 0, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, GEN4_ENABLE, BIT(21), BIT(21), 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, CYA, BIT(0) | BIT(2) | BIT(3) | BIT(13) | BIT(23), 0, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, LINK_CONFIG, 3u << 18, 0, 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, LINK_CONTROL2, 0xfu << 16, 4u << 16, 0);
++            if (result == CMP_PCIE_OK)
++                result = set_tls(&plan, 0, 4, 0);
++            if (result == CMP_PCIE_OK)
++                result = ensure_upstream_tls(&plan, 4, 0);
++            if (result == CMP_PCIE_OK)
++                result = change_speed(&plan, 4, 0);
++        }
+     }
+     if (result == CMP_PCIE_OK) {
+         uint32_t actual;

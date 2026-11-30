@@ -1,0 +1,7 @@
+# CMP 170HX 8GB OTP-unlocked (10DE:20C2) - ALL installed cards, any PCIe slot
+# 80 GiB VRAM + Full SM/Speed + PCIe Gen3 (safe first PCIe test)
+version=1
+scope=all
+device=0x20c2
+initialize=0x1
+pcie=0x3
