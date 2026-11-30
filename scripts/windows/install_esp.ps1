@@ -4,16 +4,14 @@
     NEVER modifies or overwrites \EFI\Microsoft\Boot\bootmgfw.efi or existing OS bootloaders.
 
 .DESCRIPTION
-    Installs CMPBOOT.EFI, boot.cfg, and config.txt into \EFI\CMPPREBOOT\ on the selected ESP:
-      -Target auto    : Prefers an ESP containing \EFI\ubuntu or \EFI\grub if present; otherwise uses the Windows ESP.
-      -Target windows : Installs onto the ESP containing \EFI\Microsoft\Boot\bootmgfw.efi (for Windows-only PCs).
-      -Target linux   : Installs onto the ESP containing a Linux bootloader (\EFI\ubuntu, \EFI\debian, \EFI\fedora, \EFI\arch, \EFI\systemd).
-
-    Optionally creates or removes a separate, reversible UEFI NVRAM boot entry via bcdedit (-AddBootEntry / -Remove).
+    Safety checks included:
+      - Validates PE32+ x86_64 EFI_APPLICATION header before touching any ESP.
+      - Warns if UEFI Secure Boot is still enabled.
+      - Initializes \EFI\CMPPREBOOT\guard.state crash-loop sentinel cleanly.
 
 .EXAMPLE
-    .\install_esp.ps1 -EfiPath .\CMPBOOT.EFI -Target auto -Mode full-80g-gen3
-    .\install_esp.ps1 -EfiPath .\CMPBOOT.EFI -Target windows -Mode full-80g-gen4 -AddBootEntry
+    .\install_esp.ps1 -EfiPath .\build\CMPBOOT.EFI -Target auto -Mode full-80g-gen3
+    .\install_esp.ps1 -EfiPath .\build\CMPBOOT.EFI -Target windows -Mode full-80g-gen3 -AddBootEntry
     .\install_esp.ps1 -Remove
 #>
 param(
@@ -39,9 +37,30 @@ if (-not $isAdmin) {
     exit 1
 }
 
-if (-not $Remove -and (-not $EfiPath -or -not (Test-Path $EfiPath))) {
-    Write-Error "Specify a valid compiled EFI binary with -EfiPath (e.g. -EfiPath .\CMPBOOT.EFI)."
-    exit 1
+function Assert-ValidUefiApp([string]$Path) {
+    if (-not $Path -or -not (Test-Path $Path)) { throw "Specify a valid compiled EFI binary with -EfiPath (e.g. -EfiPath .\build\CMPBOOT.EFI)." }
+    $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $Path))
+    if ($bytes.Length -lt 65536) { throw "SAFETY ABORT: $Path is too small ($($bytes.Length) bytes) to be a valid CMPBOOT.EFI." }
+    if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "SAFETY ABORT: $Path is missing MZ header." }
+    $peOff = [BitConverter]::ToUInt32($bytes, 0x3C)
+    if ($peOff + 96 -gt $bytes.Length -or $bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45) {
+        throw "SAFETY ABORT: $Path is missing PE signature."
+    }
+    $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+    $magic   = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+    $subsys  = [BitConverter]::ToUInt16($bytes, $peOff + 24 + 68)
+    if ($machine -ne 0x8664 -or $magic -ne 0x020B -or $subsys -ne 10) {
+        throw ("SAFETY ABORT: Invalid PE32+ EFI header (machine=0x{0:X4}, magic=0x{1:X4}, subsystem={2})." -f $machine, $magic, $subsys)
+    }
+}
+
+if (-not $Remove) {
+    Assert-ValidUefiApp $EfiPath
+    try {
+        if (Confirm-SecureBootUEFI -ErrorAction Stop) {
+            Write-Warning "UEFI Secure Boot is currently ENABLED! Disable Secure Boot in BIOS before booting CMPBOOT.EFI."
+        }
+    } catch {}
 }
 
 $Esps = Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' }
@@ -59,7 +78,6 @@ if (-not $TempLetter) {
 
 $LinuxDirs = @('EFI\ubuntu', 'EFI\debian', 'EFI\fedora', 'EFI\arch', 'EFI\systemd', 'EFI\opensuse', 'EFI\grub')
 
-# Inspect all ESPs first
 $Inspected = @()
 foreach ($esp in $Esps) {
     $added = $false
@@ -114,7 +132,6 @@ if ($Remove) {
         }
     }
     Write-Host "Done. Stock Windows Boot Manager (\EFI\Microsoft\Boot\bootmgfw.efi) was NOT modified." -ForegroundColor Green
-    Write-Host "If you created a bcdedit firmware entry, inspect with 'bcdedit /enum firmware' and delete its GUID with 'bcdedit /delete {guid}'." -ForegroundColor Gray
     exit 0
 }
 
@@ -159,8 +176,16 @@ try {
     }
     [System.IO.File]::WriteAllText((Join-Path $dir 'config.txt'), $cfgBody, (New-Object System.Text.UTF8Encoding($false)))
 
-    Write-Host "[+] Installed to Disk $($esp.DiskNumber) Partition $($esp.PartitionNumber) -> \EFI\CMPPREBOOT\" -ForegroundColor Green
-    Write-Host "    CMPBOOT.EFI, boot.cfg, config.txt (mode='$Mode', device=$DeviceId)"
+    $guardPath = Join-Path $dir 'guard.state'
+    $osByte = [byte]0x5F # '_'
+    if (Test-Path $guardPath) {
+        $old = [System.IO.File]::ReadAllBytes($guardPath)
+        if ($old.Length -ge 2 -and $old[1] -ge 0x30 -and $old[1] -le 0x39) { $osByte = [byte]0x30 }
+    }
+    [System.IO.File]::WriteAllBytes($guardPath, [byte[]]@(0x43, $osByte))
+
+    Write-Host "[+] Installed to Disk $($esp.DiskNumber) Partition $($esp.PartitionNumber) -> \EFI\CMPPREBOOT\ (PE32+ EFI verified)" -ForegroundColor Green
+    Write-Host "    CMPBOOT.EFI, boot.cfg, config.txt (mode='$Mode', device=$DeviceId), guard.state"
 
     if ($AddBootEntry) {
         $copyOut = & bcdedit /copy '{bootmgr}' /d 'Windows 11 (CMP 170HX Pre-Boot Unlock)'
@@ -171,7 +196,6 @@ try {
             & bcdedit /set $newGuid path '\EFI\CMPPREBOOT\CMPBOOT.EFI' | Out-Null
             Write-Host "[+] Created optional UEFI firmware entry $newGuid (stock Windows Boot Manager left untouched as default)." -ForegroundColor Green
             Write-Host "    Select 'Windows 11 (CMP 170HX Pre-Boot Unlock)' in your BIOS boot menu to test first." -ForegroundColor Cyan
-            Write-Host "    Once verified, you can set it first in BIOS Boot Order or run: bcdedit /set {fwbootmgr} displayorder $newGuid /addfirst" -ForegroundColor Gray
         } else {
             Write-Warning "Could not parse GUID from bcdedit /copy output; add the UEFI boot entry manually."
         }

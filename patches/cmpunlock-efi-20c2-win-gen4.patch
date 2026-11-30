@@ -33,27 +33,27 @@ index 30cc95d..7411c60 100644
              parsed.initialize = (uint32_t)number;
              parsed.options_present |= CMP_CONFIG_INITIALIZE;
 diff --git a/efi/fuses.c b/efi/fuses.c
-index a496a18..6e25549 100644
+index a496a18..d2116da 100644
 --- a/efi/fuses.c
 +++ b/efi/fuses.c
-@@ -135,7 +135,7 @@ int cmp_apply_fuses(const cmp_config *config, const cmp_io *io)
- 
-     if (config == NULL)
-         return CMP_FUSES_UNSUPPORTED;
--    if (config->present == 0 && !config->initialize)
-+    if (config->present == 0)
-         return CMP_FUSES_OK;
-     if (config->present & ~CMP_PREBOOT_FIELDS)
-         return CMP_FUSES_UNSUPPORTED;
+@@ -156,7 +156,7 @@ int cmp_apply_fuses(const cmp_config *config, const cmp_io *io)
+     if (read_value(io, DISABLE_SW_OVERRIDE, &value) != CMP_FUSES_OK)
+         return CMP_FUSES_IO_ERROR;
+     if (value & 1u)
+-        return CMP_FUSES_UNSUPPORTED;
++        return config->present == 0 ? CMP_FUSES_OK : CMP_FUSES_UNSUPPORTED;
+     if (read_value(io, GFW_STATUS, &value) != CMP_FUSES_OK)
+         return CMP_FUSES_IO_ERROR;
+     if ((value & 0xffu) != 0xffu)
 diff --git a/efi/handoff.c b/efi/handoff.c
-index a5bd46b..7557bb5 100644
+index a5bd46b..9d900c9 100644
 --- a/efi/handoff.c
 +++ b/efi/handoff.c
-@@ -295,6 +295,24 @@ EFI_STATUS cmp_handoff_arm(cmp_handoff_log log)
+@@ -295,6 +295,32 @@ EFI_STATUS cmp_handoff_arm(cmp_handoff_log log)
      if (!path) return EFI_OUT_OF_RESOURCES;
      status = load_image(path, boot_config.options, boot_config.options_bytes);
      FreePool(path);
-+    if (EFI_ERROR(status)) {
++    if (status == EFI_NOT_FOUND) {
 +        EFI_HANDLE *handles = NULL;
 +        UINTN count = 0, i;
 +        if (!EFI_ERROR(LibLocateHandle(ByProtocol, &fs_guid, NULL, &count, &handles))) {
@@ -70,23 +70,23 @@ index a5bd46b..7557bb5 100644
 +            }
 +            if (handles) FreePool(handles);
 +        }
++        if (status == EFI_NOT_FOUND) {
++            automatic = TRUE;
++            if (!EFI_ERROR(load_next())) {
++                log(L"HANDOFF loader missing on all volumes; falling back to BootOrder\r\n");
++                return EFI_SUCCESS;
++            }
++            automatic = FALSE;
++        }
 +    }
      return status;
  }
  
 diff --git a/efi/initialize.c b/efi/initialize.c
-index 24a3158..7b4bd14 100644
+index 24a3158..ccbb856 100644
 --- a/efi/initialize.c
 +++ b/efi/initialize.c
-@@ -238,22 +238,40 @@ static int initialize_topology(const cmp_config *config, const cmp_gpu_io *io)
- 
- int cmp_initialize_memory(const cmp_config *config, const cmp_gpu_io *io)
- {
--    uint32_t cfg1, lmr, disabled;
--    unsigned station;
-+    uint32_t cfg1, lmr, disabled, gpc_dis;
-+    unsigned station, g;
-     if (!config)
+@@ -244,12 +244,20 @@ int cmp_initialize_memory(const cmp_config *config, const cmp_gpu_io *io)
          return CMP_INITIALIZE_UNSUPPORTED;
      if (!config->initialize)
          return CMP_INITIALIZE_OK;
@@ -97,20 +97,9 @@ index 24a3158..7b4bd14 100644
          return CMP_INITIALIZE_IO_ERROR;
 -    cfg1 = 0x02669000U;
 -    lmr = 0x28aU;
-+    TRY(speed_select(io));
-+    /* Apply SM-RECONFIG override (0x820a40 + g*4 <- 0xff) for 0x20c2 OTP cards (up to 128 SM) */
-+    if (config->device == 0x20c2U &&
-+        read_register(io, 0x00820350U, &gpc_dis) == CMP_INITIALIZE_OK &&
-+        (gpc_dis & ~0xffU) == 0 && gpc_dis != 0xffU) {
-+        for (g = 0; g < 8; ++g) {
-+            if (gpc_dis & (1U << g))
-+                continue;
-+            (void)write_register(io, 0x00820a40U + g * 4U, 0xffU);
-+        }
-+    }
-+    /* initialize=0x2: SS0/SS1 + SM-RECONFIG only (keep cold VRAM geometry for isolated test) */
++    /* initialize=0x2: SS0/SS1 + topology only (keep cold VRAM geometry for isolated test) */
 +    if (config->initialize == 2)
-+        return CMP_INITIALIZE_OK;
++        return speed_select(io);
 +    if (config->device == 0x20c2U) {
 +        cfg1 = 0x02779000U;
 +        lmr = 0x28bU;
@@ -121,11 +110,7 @@ index 24a3158..7b4bd14 100644
      TRY(read_register(io, 0x00820368U, &disabled));
      if ((disabled & ~0xffffffU) || disabled == 0xffffffU)
          return CMP_INITIALIZE_VERIFY_FAILED;
--    TRY(speed_select(io));
-     TRY(write_checked(io, 0x009a0204U, cfg1, 0xffffffffU));
-     for (station = 0; station < 24; ++station) {
-         uint32_t value, address = 0x00900204U + station * 0x4000U;
-@@ -272,7 +290,7 @@ int cmp_initialize_topology(const cmp_config *config, const cmp_gpu_io *io)
+@@ -272,7 +280,7 @@ int cmp_initialize_topology(const cmp_config *config, const cmp_gpu_io *io)
          return CMP_INITIALIZE_UNSUPPORTED;
      if (!config->initialize)
          return CMP_INITIALIZE_OK;
@@ -135,10 +120,190 @@ index 24a3158..7b4bd14 100644
      if (!io || !io->mmio.read || !io->mmio.write || !io->stall_us)
          return CMP_INITIALIZE_IO_ERROR;
 diff --git a/efi/main.c b/efi/main.c
-index 0e5f5bf..b1e5b54 100644
+index 0e5f5bf..60343e4 100644
 --- a/efi/main.c
 +++ b/efi/main.c
-@@ -292,8 +292,15 @@ static EFI_STATUS apply_config(EFI_PCI_IO *pci, UINT16 device, UINT32 high, UINT
+@@ -12,6 +12,9 @@
+ #include "ui.h"
+ 
+ static EFI_FILE_HANDLE log_file;
++static EFI_FILE_HANDLE guard_file;
++static CHAR8 guard_bytes[2];
++static BOOLEAN guard_active;
+ static EFI_GUID pci_guid = EFI_PCI_IO_PROTOCOL_GUID;
+ static EFI_GUID fs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+ static EFI_GUID loaded_guid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+@@ -73,6 +76,169 @@ static EFI_STATUS open_log(EFI_HANDLE image)
+     return status;
+ }
+ 
++static BOOLEAN config_modifies_gpu(const cmp_config *c)
++{
++    return c->present != 0 || c->initialize != 0 || c->pcie_generation != 0 ||
++           c->pci_device_id != 0 || c->subsystem_id != 0 || c->mig_prepare != 0 ||
++           c->nafll_repair != 0 || c->tpc_clear != 0 || c->tpc_clear2 != 0 ||
++           c->tpc128 != 0;
++}
++
++static BOOLEAN any_config_modifies_gpu(const cmp_config_set *set)
++{
++    UINTN i;
++    if (set->has_common && config_modifies_gpu(&set->common))
++        return TRUE;
++    for (i = 0; i < set->count; ++i)
++        if (config_modifies_gpu(&set->cards[i]))
++            return TRUE;
++    return FALSE;
++}
++
++static EFI_STATUS write_guard(CHAR8 uefi_state, CHAR8 os_state)
++{
++    UINTN size = 2;
++    EFI_STATUS status;
++    if (!guard_file) return EFI_SUCCESS;
++    guard_bytes[0] = uefi_state;
++    guard_bytes[1] = os_state;
++    status = uefi_call_wrapper(guard_file->SetPosition, 2, guard_file, 0);
++    if (EFI_ERROR(status)) return status;
++    status = uefi_call_wrapper(guard_file->Write, 3, guard_file, &size, guard_bytes);
++    if (!EFI_ERROR(status) && size != 2) status = EFI_DEVICE_ERROR;
++    if (!EFI_ERROR(status))
++        status = uefi_call_wrapper(guard_file->Flush, 1, guard_file);
++    return status;
++}
++
++static VOID close_guard(VOID)
++{
++    if (guard_file) {
++        uefi_call_wrapper(guard_file->Close, 1, guard_file);
++        guard_file = NULL;
++    }
++    guard_active = FALSE;
++}
++
++static int poll_boot_key(EFI_SYSTEM_TABLE *system_table, UINTN timeout_ms,
++                         BOOLEAN locked_mode)
++{
++    UINTN ticks = timeout_ms / 50, i;
++    EFI_INPUT_KEY key;
++    if (!system_table || !system_table->ConIn || !system_table->ConIn->ReadKeyStroke)
++        return 0;
++    while (!EFI_ERROR(uefi_call_wrapper(system_table->ConIn->ReadKeyStroke, 2,
++                                        system_table->ConIn, &key))) {
++        /* Drain stale pre-existing keystrokes before prompt */
++    }
++    if (locked_mode)
++        log_line(L"SAFE-GUARD LOCKED: skipping GPU writes (press [R] within 2s to retry once)...\r\n");
++    else
++        log_line(L"SAFE-GUARD: press [ESC] or [S] within 1.2s for Safe Boot (skip GPU unlock)...\r\n");
++    for (i = 0; i < ticks; ++i) {
++        if (!EFI_ERROR(uefi_call_wrapper(system_table->ConIn->ReadKeyStroke, 2,
++                                        system_table->ConIn, &key))) {
++            if (locked_mode && (key.UnicodeChar == L'r' || key.UnicodeChar == L'R'))
++                return 2; /* Retry once */
++            if (!locked_mode && (key.ScanCode == 0x17 ||
++                key.UnicodeChar == L's' || key.UnicodeChar == L'S'))
++                return 1; /* Safe-skip requested */
++            if (key.UnicodeChar == L'\r' || key.UnicodeChar == L'\n' ||
++                key.UnicodeChar == L' ')
++                break;
++        }
++        uefi_call_wrapper(BS->Stall, 1, 50000);
++    }
++    return 0;
++}
++
++static BOOLEAN guard_begin(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
++{
++    EFI_LOADED_IMAGE *loaded;
++    EFI_FILE_IO_INTERFACE *fs;
++    EFI_FILE_HANDLE root, directory;
++    EFI_STATUS status;
++    UINTN size = 2;
++    int key_action;
++    guard_bytes[0] = 'C';
++    guard_bytes[1] = '_';
++    guard_active = FALSE;
++    if (!config_enabled || !any_config_modifies_gpu(&configs))
++        return TRUE;
++
++    status = uefi_call_wrapper(BS->HandleProtocol, 3, image, &loaded_guid, (VOID **)&loaded);
++    if (!EFI_ERROR(status))
++        status = uefi_call_wrapper(BS->HandleProtocol, 3, loaded->DeviceHandle, &fs_guid, (VOID **)&fs);
++    if (!EFI_ERROR(status))
++        status = uefi_call_wrapper(fs->OpenVolume, 2, fs, &root);
++    if (!EFI_ERROR(status)) {
++        status = uefi_call_wrapper(root->Open, 5, root, &directory, L"\\EFI\\CMPPREBOOT",
++                                  EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, EFI_FILE_DIRECTORY);
++        uefi_call_wrapper(root->Close, 1, root);
++    }
++    if (!EFI_ERROR(status)) {
++        status = uefi_call_wrapper(directory->Open, 5, directory, &guard_file, L"guard.state",
++                                  EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
++        uefi_call_wrapper(directory->Close, 1, directory);
++    }
++    if (!EFI_ERROR(status) && guard_file) {
++        CHAR8 raw[2] = {'C', '_'};
++        if (!EFI_ERROR(uefi_call_wrapper(guard_file->Read, 3, guard_file, &size, raw))) {
++            if (size >= 1 && (raw[0] == 'C' || raw[0] == 'I' || raw[0] == 'L'))
++                guard_bytes[0] = raw[0];
++            if (size >= 2 && (raw[1] == '_' || (raw[1] >= '0' && raw[1] <= '9')))
++                guard_bytes[1] = raw[1];
++        }
++    } else {
++        guard_file = NULL;
++    }
++
++    if (guard_bytes[0] == 'I') {
++        log_line(L"SAFE-GUARD TRIPPED: previous UEFI run crashed mid-patch; latching safe passthrough\r\n");
++        (void)write_guard('L', guard_bytes[1]);
++    } else if (guard_bytes[1] >= '2' && guard_bytes[1] <= '9') {
++        log_line(L"SAFE-GUARD TRIPPED: OS boot watchdog failed %d consecutive boots; latching safe passthrough\r\n",
++                 (UINTN)(guard_bytes[1] - '0'));
++        (void)write_guard('L', guard_bytes[1]);
++    }
++
++    if (guard_bytes[0] == 'L') {
++        key_action = poll_boot_key(system_table, 2000, TRUE);
++        if (key_action == 2) {
++            CHAR8 next_os = (guard_bytes[1] >= '0' && guard_bytes[1] <= '9') ? '0' : '_';
++            log_line(L"SAFE-GUARD: user requested one-time retry ([R])\r\n");
++            (void)write_guard('C', next_os);
++        } else {
++            log_line(L"SAFE-GUARD: skipping all GPU modifications for safe OS boot\r\n");
++            close_guard();
++            return FALSE;
++        }
++    } else {
++        key_action = poll_boot_key(system_table, 1200, FALSE);
++        if (key_action == 1) {
++            log_line(L"SAFE-GUARD: user requested Safe Boot via keyboard; skipping GPU unlock\r\n");
++            close_guard();
++            return FALSE;
++        }
++    }
++
++    {
++        CHAR8 next_os = guard_bytes[1];
++        if (next_os == '0' || next_os == '1')
++            next_os = (CHAR8)(next_os + 1);
++        if (!EFI_ERROR(write_guard('I', next_os)))
++            guard_active = TRUE;
++    }
++    return TRUE;
++}
++
++static VOID guard_finish(VOID)
++{
++    if (guard_active && guard_file)
++        (void)write_guard('C', guard_bytes[1]);
++    close_guard();
++}
++
+ static EFI_STATUS read_reg(EFI_PCI_IO *pci, UINT32 offset, UINT32 *value)
+ {
+     return uefi_call_wrapper(pci->Mem.Read, 6, pci, EfiPciIoWidthUint32, 0,
+@@ -292,8 +458,15 @@ static EFI_STATUS apply_config(EFI_PCI_IO *pci, UINT16 device, UINT32 high, UINT
          if (EFI_ERROR(status)) return status;
      }
      if (requested.pcie_generation) {
@@ -156,8 +321,74 @@ index 0e5f5bf..b1e5b54 100644
      }
      if (requested.present || needs_booter) {
          cmp_recovery_io recovery = { io, recovery_pci_read, recovery_pci_write, recovery_stall };
+@@ -344,6 +517,20 @@ static EFI_STATUS apply_config(EFI_PCI_IO *pci, UINT16 device, UINT32 high, UINT
+         log_line(L"TOPOLOGY-INITIALIZE-RESULT %d\r\n", result);
+         if (result != CMP_INITIALIZE_OK) {
+             outcome = EFI_DEVICE_ERROR;
++        } else if (requested.device == 0x20c2U &&
++                   !(requested.present & 0x1ffU) &&
++                   !requested.tpc_clear && !requested.tpc_clear2 && !requested.tpc128) {
++            /* Apply SM-RECONFIG override (0x820a40 + g*4 <- 0xff) on OTP-burned 0x20c2 cards (up to 128 SM) */
++            uint32_t dsov = 0, gpc_dis = 0;
++            unsigned g;
++            if (fuse_read(pci, 0x00820084U, &dsov) == 0 && (dsov & 1U) != 0 &&
++                fuse_read(pci, 0x00820350U, &gpc_dis) == 0 &&
++                (gpc_dis & ~0xffU) == 0 && gpc_dis != 0xffU) {
++                for (g = 0; g < 8; ++g) {
++                    if (!(gpc_dis & (1U << g)))
++                        (void)fuse_write(pci, 0x00820a40U + g * 4U, 0xffU);
++                }
++            }
+         }
+     } else if (requested.nafll_repair) {
+         result = cmp_repair_nafll(&requested, &gpu_io);
+@@ -363,9 +550,18 @@ static EFI_STATUS apply_config(EFI_PCI_IO *pci, UINT16 device, UINT32 high, UINT
+         };
+         result = cmp_pcie_train(&endpoint, &upstream, requested.pcie_generation);
+         log_line(L"PCIE-RESULT %d target=%d\r\n", result, (UINTN)requested.pcie_generation);
+-        if (result == CMP_PCIE_ROLLBACK_FAILED)
++        if (result != CMP_PCIE_OK && result != CMP_PCIE_ROLLBACK_FAILED &&
++            requested.pcie_generation == 4) {
++            log_line(L"PCIE Gen4 unavailable (%d); attempting automatic fallback to Gen3\r\n", result);
++            result = cmp_pcie_train(&endpoint, &upstream, 3);
++            log_line(L"PCIE-FALLBACK-RESULT %d target=3\r\n", result);
++        }
++        if (result == CMP_PCIE_ROLLBACK_FAILED) {
+             disable_gpu(pci, restore_pci_attributes);
+-        if (result != CMP_PCIE_OK) return EFI_DEVICE_ERROR;
++            return EFI_DEVICE_ERROR;
++        }
++        if (result != CMP_PCIE_OK)
++            outcome = EFI_DEVICE_ERROR;
+     }
+     if (requested.pci_device_id) {
+         cmp_recovery_io endpoint = {
+@@ -530,11 +726,15 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
+         }
+         log_line(L"BOOT configuration ignored: %r; continuing with BootOrder\r\n", status);
+     }
++    guard_file = NULL;
++    guard_active = FALSE;
+     status = uefi_call_wrapper(RT->GetTime, 2, &time, NULL);
+     if (!EFI_ERROR(status))
+         log_line(L"TIME %04d-%02d-%02dT%02d:%02d:%02d\r\n", (UINTN)time.Year,
+                  (UINTN)time.Month, (UINTN)time.Day, (UINTN)time.Hour,
+                  (UINTN)time.Minute, (UINTN)time.Second);
++    if (!guard_begin(image, system_table))
++        config_enabled = FALSE;
+     status = LibLocateHandle(ByProtocol, &pci_guid, NULL, &count, &handles);
+     if (EFI_ERROR(status)) {
+         log_line(L"PCI enumeration: %r\r\n", status);
+@@ -571,6 +771,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system_table)
+             if (EFI_ERROR(status)) failed++;
+         }
+     }
++    guard_finish();
+     if (failed) gpu_status = EFI_DEVICE_ERROR;
+     if (config_enabled) {
+         log_line(L"CONFIG targets=%d matched=%d\r\n", (UINTN)configs.count, config_matches);
 diff --git a/efi/pcie.c b/efi/pcie.c
-index 3d7d019..985a181 100644
+index 3d7d019..c71d363 100644
 --- a/efi/pcie.c
 +++ b/efi/pcie.c
 @@ -9,14 +9,14 @@
@@ -197,7 +428,7 @@ index 3d7d019..985a181 100644
      /* Link Status 2 shares this DWORD; zero avoids clearing its W1C status. */
 -    current = (current & 0xfff0u) | (target & 0xfu);
 +    if (rollback)
-+        current = (current & ~0x002fu) | (target & 0x002fu);
++        current = (current & 0xffd0u) | (target & 0x002fu);
 +    else
 +        current = (current & 0xfff0u) | (target & 0xfu);
      if (!plan->tls_touched[side])
@@ -303,11 +534,13 @@ index 3d7d019..985a181 100644
      result = find_pcie(plan->endpoint, 0, &cap[0]);
      if (result != CMP_PCIE_OK)
          return result;
-@@ -288,11 +359,15 @@ static int prepare(struct train_plan *plan, unsigned int generation)
+@@ -288,11 +359,17 @@ static int prepare(struct train_plan *plan, unsigned int generation)
      for (i = 0; i < REGISTER_COUNT; ++i) {
          if (generation != 4 && i >= GEN4_RESTRICTION)
              continue;
 +        if (plan->otp_mode && i == GEN4_ENABLE)
++            continue;
++        if (!plan->otp_mode && i >= PHY_CE4)
 +            continue;
          if (mmio_read(plan->endpoint, offsets[i], &plan->saved[i]) != 0)
              return CMP_PCIE_IO_ERROR;
@@ -319,44 +552,85 @@ index 3d7d019..985a181 100644
      for (i = 0; i < 2; ++i) {
          plan->tls_offset[i] = i == 0 ? NATIVE_LINK_CONTROL2 : cap[i] + 0x30u;
          if (read_tls(plan, i, &plan->tls_saved[i]) != CMP_PCIE_OK)
-@@ -423,7 +498,7 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
+@@ -423,46 +500,121 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
      result = prepare(&plan, generation);
      if (result != CMP_PCIE_OK)
          return result;
 -    result = update(&plan, OPT, BIT(0), 0, 0);
-+    result = plan.otp_mode ? CMP_PCIE_OK : update(&plan, OPT, BIT(0), 0, 0);
-     if (result == CMP_PCIE_OK)
-         result = update(&plan, XP3G_VAL0, UINT32_MAX, 0, 0);
-     if (result == CMP_PCIE_OK)
-@@ -434,7 +509,7 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
-         result = update(&plan, XP3G_OVR3, UINT32_MAX, 4, 0);
-     if (result == CMP_PCIE_OK)
-         result = update(&plan, VSEC_DEVICE, BIT(0), BIT(0), 0);
+-    if (result == CMP_PCIE_OK)
+-        result = update(&plan, XP3G_VAL0, UINT32_MAX, 0, 0);
+-    if (result == CMP_PCIE_OK)
+-        result = update(&plan, XP3G_OVR0, UINT32_MAX, 1, 0);
+-    if (result == CMP_PCIE_OK)
+-        result = update(&plan, XP3G_VAL3, UINT32_MAX, 0x00200000u, 0);
+-    if (result == CMP_PCIE_OK)
+-        result = update(&plan, XP3G_OVR3, UINT32_MAX, 4, 0);
+-    if (result == CMP_PCIE_OK)
+-        result = update(&plan, VSEC_DEVICE, BIT(0), BIT(0), 0);
 -    if (generation == 4) {
-+    if (generation == 4 && !plan.otp_mode) {
++    /* Warm-reboot / pre-trained guard: never tear down or re-run E1 on an already-trained link. */
++    if (plan.original_speed >= generation) {
++        uint32_t status = 0;
++        if ((plan.tls_saved[0] & 0xfu) < generation)
++            result = set_tls(&plan, 0, generation, 0);
          if (result == CMP_PCIE_OK)
-             result = update(&plan, GEN4_RESTRICTION, BIT(25), BIT(25), 0);
-         if (result == CMP_PCIE_OK)
-@@ -447,22 +522,79 @@ int cmp_pcie_train(const cmp_recovery_io *endpoint,
-             result = change_speed(&plan, stage, 0);
+-            result = update(&plan, GEN4_RESTRICTION, BIT(25), BIT(25), 0);
+-        if (result == CMP_PCIE_OK)
+-            result = update(&plan, GEN4_ENABLE, BIT(21), 0, 0);
+-    }
+-    for (stage = generation == 2 ? 2u : 1u;
+-         result == CMP_PCIE_OK && stage <= (generation == 2 ? 2u : 3u); ++stage) {
+-        result = configure_stage(&plan, stage);
+-        if (result == CMP_PCIE_OK)
+-            result = change_speed(&plan, stage, 0);
++            result = ensure_upstream_tls(&plan, generation, 0);
++        if (result == CMP_PCIE_OK) {
++            result = mmio_read(plan.endpoint, LINK_STATUS, &status);
++            if (result == CMP_PCIE_OK &&
++                ((status & BIT(27)) || ((status >> 16) & 0xfu) < generation ||
++                 ((status >> 20) & 0x3fu) != plan.original_width))
++                result = CMP_PCIE_VERIFY_FAILED;
++        }
++        return result == CMP_PCIE_OK ? CMP_PCIE_OK : rollback(&plan, result);
      }
-     if (generation == 4) {
+-    if (generation == 4) {
 -        if (result == CMP_PCIE_OK)
 -            result = update(&plan, GEN4_RESTRICTION, BIT(25), 0, 0);
 -        if (result == CMP_PCIE_OK)
 -            result = update(&plan, GEN4_ENABLE, BIT(21), BIT(21), 0);
--        if (result == CMP_PCIE_OK)
++    if (!(plan.otp_mode && generation == 4 && plan.original_speed == 3)) {
++        result = plan.otp_mode ? CMP_PCIE_OK : update(&plan, OPT, BIT(0), 0, 0);
+         if (result == CMP_PCIE_OK)
 -            result = update(&plan, CYA, BIT(0) | BIT(2) | BIT(3) | BIT(13) | BIT(23), 0, 0);
--        if (result == CMP_PCIE_OK)
++            result = update(&plan, XP3G_VAL0, UINT32_MAX, 0, 0);
+         if (result == CMP_PCIE_OK)
 -            result = update(&plan, LINK_CONFIG, 3u << 18, 0, 0);
--        if (result == CMP_PCIE_OK)
++            result = update(&plan, XP3G_OVR0, UINT32_MAX, 1, 0);
+         if (result == CMP_PCIE_OK)
 -            result = update(&plan, LINK_CONTROL2, 0xfu << 16, 4u << 16, 0);
--        if (result == CMP_PCIE_OK)
++            result = update(&plan, XP3G_VAL3, UINT32_MAX, 0x00200000u, 0);
+         if (result == CMP_PCIE_OK)
 -            result = set_tls(&plan, 0, 4, 0);
--        if (result == CMP_PCIE_OK)
++            result = update(&plan, XP3G_OVR3, UINT32_MAX, 4, 0);
+         if (result == CMP_PCIE_OK)
 -            result = ensure_upstream_tls(&plan, 4, 0);
 -        if (result == CMP_PCIE_OK)
 -            result = change_speed(&plan, 4, 0);
++            result = update(&plan, VSEC_DEVICE, BIT(0), BIT(0), 0);
++        if (generation == 4 && !plan.otp_mode) {
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, GEN4_RESTRICTION, BIT(25), BIT(25), 0);
++            if (result == CMP_PCIE_OK)
++                result = update(&plan, GEN4_ENABLE, BIT(21), 0, 0);
++        }
++        for (stage = generation == 2 ? 2u : 1u;
++             result == CMP_PCIE_OK && stage <= (generation == 2 ? 2u : 3u); ++stage) {
++            result = configure_stage(&plan, stage);
++            if (result == CMP_PCIE_OK)
++                result = change_speed(&plan, stage, 0);
++        }
++    }
++    if (generation == 4) {
 +        if (plan.otp_mode) {
 +            /* Proven GA100 8GB OTP E1 7-write PHY init (single aligned 32-bit stores + HASD + quiet window) */
 +            if (result == CMP_PCIE_OK)
@@ -433,3 +707,236 @@ index 3d7d019..985a181 100644
      }
      if (result == CMP_PCIE_OK) {
          uint32_t actual;
+diff --git a/efi/tests/booter_test.c b/efi/tests/booter_test.c
+index 80ea7dc..40a76cd 100644
+--- a/efi/tests/booter_test.c
++++ b/efi/tests/booter_test.c
+@@ -261,6 +261,7 @@ static int fake_read(void *context, uint32_t offset, uint32_t *value)
+     }
+     if (offset == 0x00118234) { *value = gpu->gfw; return 0; }
+     if (offset == 0x00110100) { *value = gpu->gsp; return 0; }
++    if (offset == 0x00100ce0) { *value = 0; return 0; }
+     if (offset == 0x001fa824) { *value = gpu->wpr2_lo; return 0; }
+     if (offset == 0x001fa814 || offset == 0x001fa818) {
+         if (gpu->permission_read_fail && gpu->permission_writes == gpu->permission_read_fail)
+diff --git a/efi/tests/config_test.c b/efi/tests/config_test.c
+index 2766fd5..4215c2c 100644
+--- a/efi/tests/config_test.c
++++ b/efi/tests/config_test.c
+@@ -102,7 +102,8 @@ int main(void)
+         assert(parse(text).pcie_generation == generation);
+     }
+     reject(BASE "pcie=0x5\n");
+-    reject(BASE "initialize=0x2\n");
++    assert(parse(BASE "initialize=0x2\n").initialize == 2);
++    reject(BASE "initialize=0x3\n");
+     reject(BASE "mig_prepare=0x2\n");
+     reject(BASE "gpc=0x1\ntpc_clear=0x1\n");
+     reject(BASE "gen3_disable=0x1\npcie=0x3\n");
+diff --git a/efi/tests/efi_main_stubs/efi.h b/efi/tests/efi_main_stubs/efi.h
+index 0456edd..a56a739 100644
+--- a/efi/tests/efi_main_stubs/efi.h
++++ b/efi/tests/efi_main_stubs/efi.h
+@@ -19,8 +19,16 @@ typedef int BOOLEAN;
+ typedef UINTN EFI_STATUS;
+ typedef struct { UINT32 value; } EFI_GUID;
+ typedef struct { UINT16 Year; UINT8 Month, Day, Hour, Minute, Second; } EFI_TIME;
++typedef struct { UINT16 ScanCode; CHAR16 UnicodeChar; } EFI_INPUT_KEY;
++typedef struct text_input SIMPLE_INPUT_INTERFACE;
++struct text_input {
++    EFI_STATUS (*Reset)(SIMPLE_INPUT_INTERFACE *, BOOLEAN);
++    EFI_STATUS (*ReadKeyStroke)(SIMPLE_INPUT_INTERFACE *, EFI_INPUT_KEY *);
++};
+ typedef struct text_output SIMPLE_TEXT_OUTPUT_INTERFACE;
+ typedef struct {
++    EFI_HANDLE ConsoleInHandle;
++    SIMPLE_INPUT_INTERFACE *ConIn;
+     EFI_HANDLE ConsoleOutHandle;
+     SIMPLE_TEXT_OUTPUT_INTERFACE *ConOut;
+ } EFI_SYSTEM_TABLE;
+diff --git a/efi/tests/efi_main_test.c b/efi/tests/efi_main_test.c
+index 085297e..e1b2020 100644
+--- a/efi/tests/efi_main_test.c
++++ b/efi/tests/efi_main_test.c
+@@ -34,7 +34,15 @@ static UINTN end_matched, end_failed, degraded, locked, gpu_ends;
+ static UINTN ui_initializations, ui_writes, ui_finishes;
+ static EFI_STATUS end_status, gpu_end_status[2];
+ static const char *config_text, *boot_text;
+-static struct efi_file root, config_file;
++static struct efi_file root, config_file, preboot_dir, mock_guard_file, mock_log_file;
++static BOOLEAN enable_preboot_dir;
++static char guard_disk[2];
++static UINTN guard_disk_len, guard_flushes;
++static EFI_INPUT_KEY mock_keys[4];
++static UINTN mock_key_count, mock_key_pos;
++static SIMPLE_INPUT_INTERFACE mock_conin;
++static EFI_SYSTEM_TABLE mock_systab;
++static EFI_SYSTEM_TABLE *active_systab;
+ static EFI_FILE_IO_INTERFACE filesystem;
+ static EFI_LOADED_IMAGE loaded;
+ static EFI_BOOT_SERVICES boot_services;
+@@ -172,7 +180,52 @@ static EFI_STATUS handle_protocol(EFI_HANDLE handle, EFI_GUID *guid, VOID **out)
+     return EFI_SUCCESS;
+ }
+ static EFI_STATUS close_file(EFI_FILE_HANDLE file)
+-{ assert(file == &root || file == &config_file); return EFI_SUCCESS; }
++{
++    assert(file == &root || file == &config_file || file == &preboot_dir ||
++           file == &mock_guard_file || file == &mock_log_file);
++    return EFI_SUCCESS;
++}
++static EFI_STATUS noop_write(EFI_FILE_HANDLE file, UINTN *size, VOID *buffer)
++{ (void)file; (void)size; (void)buffer; return EFI_SUCCESS; }
++static EFI_STATUS noop_flush(EFI_FILE_HANDLE file)
++{ (void)file; return EFI_SUCCESS; }
++static EFI_STATUS noop_pos(EFI_FILE_HANDLE file, UINT64 pos)
++{ (void)file; (void)pos; return EFI_SUCCESS; }
++static EFI_STATUS guard_read_mock(EFI_FILE_HANDLE file, UINTN *size, VOID *buffer)
++{
++    assert(file == &mock_guard_file);
++    if (guard_disk_len < *size) *size = guard_disk_len;
++    if (*size) memcpy(buffer, guard_disk, *size);
++    return EFI_SUCCESS;
++}
++static EFI_STATUS guard_write_mock(EFI_FILE_HANDLE file, UINTN *size, VOID *buffer)
++{
++    assert(file == &mock_guard_file && *size == 2);
++    memcpy(guard_disk, buffer, 2);
++    guard_disk_len = 2;
++    return EFI_SUCCESS;
++}
++static EFI_STATUS guard_flush_mock(EFI_FILE_HANDLE file)
++{ assert(file == &mock_guard_file); ++guard_flushes; return EFI_SUCCESS; }
++static EFI_STATUS dir_open_mock(EFI_FILE_HANDLE file, EFI_FILE_HANDLE *out,
++                                CHAR16 *path, UINT64 mode, UINT64 flags)
++{
++    (void)mode; (void)flags;
++    assert(file == &preboot_dir);
++    if (!wcscmp(path, L"probe.log")) { *out = &mock_log_file; return EFI_SUCCESS; }
++    assert(!wcscmp(path, L"guard.state"));
++    *out = &mock_guard_file;
++    return EFI_SUCCESS;
++}
++static EFI_STATUS read_key_mock(SIMPLE_INPUT_INTERFACE *in, EFI_INPUT_KEY *key)
++{
++    assert(in == &mock_conin);
++    /* First call drains stale input; return queued keys after drain completes. */
++    if (mock_key_pos == 0) { mock_key_pos = 1; return EFI_NOT_READY; }
++    if (mock_key_pos - 1 >= mock_key_count) return EFI_NOT_READY;
++    *key = mock_keys[mock_key_pos++ - 1];
++    return EFI_SUCCESS;
++}
+ static EFI_STATUS read_file(EFI_FILE_HANDLE file, UINTN *size, VOID *buffer)
+ {
+     UINTN length = strlen(config_text);
+@@ -186,7 +239,11 @@ static EFI_STATUS open_file(EFI_FILE_HANDLE file, EFI_FILE_HANDLE *out,
+                              CHAR16 *path, UINT64 mode, UINT64 flags)
+ {
+     assert(file == &root);
+-    if (!wcscmp(path, L"\\EFI\\CMPPREBOOT")) return EFI_NOT_FOUND;
++    if (!wcscmp(path, L"\\EFI\\CMPPREBOOT")) {
++        if (!enable_preboot_dir) return EFI_NOT_FOUND;
++        *out = &preboot_dir;
++        return EFI_SUCCESS;
++    }
+     assert(!wcscmp(path, L"\\EFI\\CMPPREBOOT\\config.txt"));
+     assert(mode == EFI_FILE_MODE_READ && flags == 0);
+     if (!config_text) return EFI_NOT_FOUND;
+@@ -325,7 +382,21 @@ static void reset(UINTN cards)
+     end_status = EFI_SUCCESS;
+     memset(gpu_end_status, 0, sizeof(gpu_end_status));
+     root.Open = open_file;
+-    root.Close = config_file.Close = close_file;
++    root.Close = config_file.Close = preboot_dir.Close = mock_guard_file.Close = mock_log_file.Close = close_file;
++    preboot_dir.Open = dir_open_mock;
++    mock_log_file.Write = noop_write;
++    mock_log_file.Flush = noop_flush;
++    mock_log_file.SetPosition = noop_pos;
++    mock_guard_file.Read = guard_read_mock;
++    mock_guard_file.Write = guard_write_mock;
++    mock_guard_file.Flush = guard_flush_mock;
++    mock_guard_file.SetPosition = noop_pos;
++    enable_preboot_dir = FALSE;
++    guard_disk_len = guard_flushes = 0;
++    mock_key_count = mock_key_pos = 0;
++    mock_conin.ReadKeyStroke = read_key_mock;
++    mock_systab.ConIn = &mock_conin;
++    active_systab = NULL;
+     config_file.Read = read_file;
+     filesystem.OpenVolume = open_volume;
+     loaded.DeviceHandle = &filesystem;
+@@ -337,7 +408,7 @@ static EFI_STATUS boot(void)
+ {
+     int exit = setjmp(boot_exit);
+     if (exit) return exit == 1 ? EFI_SUCCESS : EFI_ABORTED;
+-    return efi_main(&loaded, NULL);
++    return efi_main(&loaded, active_systab);
+ }
+ 
+ static void handed_off(UINTN matched, UINTN failed, EFI_STATUS status)
+@@ -528,5 +599,36 @@ int main(void)
+     config_text = CARD_ONE "pci_device_id=0x1234\nsubsystem_id=0x5678\n";
+     assert(boot() == EFI_SUCCESS);
+     assert(gpus[0].device == 0x1234 && !gpus[0].initialized);
++
++    /* Safety guard tests: normal run ('I_' -> 'C_'), crash-loop ('I_' -> 'L_'), OS watchdog ('C2' -> 'L2'), ESC skip, [R] retry */
++    reset(1); enable_preboot_dir = TRUE;
++    assert(boot() == EFI_SUCCESS && gpus[0].memories == 1);
++    assert(guard_disk_len == 2 && guard_disk[0] == 'C' && guard_disk[1] == '_' && guard_flushes == 2);
++
++    /* Simulated mid-patch UEFI hang ('I_' left on disk) -> latches 'L_' and skips all GPU writes */
++    reset(1); enable_preboot_dir = TRUE;
++    guard_disk[0] = 'I'; guard_disk[1] = '_'; guard_disk_len = 2;
++    assert(boot() == EFI_SUCCESS && !hardware_written && !gpus[0].reads && !gpus[0].writes);
++    assert(guard_disk[0] == 'L' && guard_disk[1] == '_');
++
++    /* Simulated OS boot crash-loop ('C2' on disk) -> latches 'L2' and skips all GPU writes */
++    reset(1); enable_preboot_dir = TRUE;
++    guard_disk[0] = 'C'; guard_disk[1] = '2'; guard_disk_len = 2;
++    assert(boot() == EFI_SUCCESS && !hardware_written && !gpus[0].reads && !gpus[0].writes);
++    assert(guard_disk[0] == 'L' && guard_disk[1] == '2');
++
++    /* User presses [R] during locked prompt -> clears lock to 'C1' -> 'C1' and runs GPU init once */
++    reset(1); enable_preboot_dir = TRUE; active_systab = &mock_systab;
++    guard_disk[0] = 'L'; guard_disk[1] = '2'; guard_disk_len = 2;
++    mock_keys[0] = (EFI_INPUT_KEY){0, L'r'}; mock_key_count = 1;
++    assert(boot() == EFI_SUCCESS && gpus[0].memories == 1);
++    assert(guard_disk[0] == 'C' && guard_disk[1] == '1');
++
++    /* User presses [ESC] during normal boot banner -> skips all GPU writes for this boot */
++    reset(1); enable_preboot_dir = TRUE; active_systab = &mock_systab;
++    guard_disk[0] = 'C'; guard_disk[1] = '_'; guard_disk_len = 2;
++    mock_keys[0] = (EFI_INPUT_KEY){0x17, 0}; mock_key_count = 1;
++    assert(boot() == EFI_SUCCESS && !hardware_written && !gpus[0].reads && !gpus[0].writes);
++    assert(guard_disk[0] == 'C' && guard_disk[1] == '_');
+     return 0;
+ }
+diff --git a/efi/tests/initialize_test.c b/efi/tests/initialize_test.c
+index 49f41ea..02b98aa 100644
+--- a/efi/tests/initialize_test.c
++++ b/efi/tests/initialize_test.c
+@@ -368,7 +368,7 @@ static int phase_validation(void)
+         CHECK(phases[phase](&config, 0) == CMP_INITIALIZE_OK);
+         config.initialize = 1;
+         config.device = 0x2082;
+-        config.initialize = 2;
++        config.initialize = 3;
+         CHECK(phases[phase](&config, &io) == CMP_INITIALIZE_UNSUPPORTED);
+         config.initialize = 1;
+         CHECK(phases[phase](&config, 0) == CMP_INITIALIZE_IO_ERROR);
+@@ -482,12 +482,13 @@ static int memory_profiles(void)
+     cmp_gpu_io io;
+     unsigned profile, station;
+     for (profile = 0; profile < 2; ++profile) {
+-        uint32_t cfg1 = 0x02669000;
++        uint32_t cfg1 = profile ? 0x02779000U : 0x02669000U;
++        uint32_t lmr = profile ? 0x28bU : 0x28aU;
+         setup(&mock, &config, &io, 0);
+         config.device = profile ? 0x20c2 : 0x2082;
+         CHECK(cmp_initialize_memory(&config, &io) == CMP_INITIALIZE_OK);
+         CHECK(reg_at(&mock, 0x9a0204)->value == cfg1);
+-        CHECK(reg_at(&mock, 0x100ce0)->value == 0x28aU);
++        CHECK(reg_at(&mock, 0x100ce0)->value == lmr);
+         CHECK(reg_at(&mock, 0x82381c)->value == 0x88888888);
+         CHECK(reg_at(&mock, 0x823820)->value == 8);
+         CHECK(reg_at(&mock, 0x820368)->value == 0x30c);

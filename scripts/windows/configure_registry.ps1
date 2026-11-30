@@ -5,16 +5,17 @@
     Never modifies any other NVIDIA, AMD, or Intel display adapter, PCI bridge, or storage driver.
 
 .DESCRIPTION
-    Enables GSP-RM (EnableGpuFirmware=1) and PCIe Gen2/Gen3/Gen4 link speed support
-    (RmForceEnableGen2=1, RMPcieLinkSpeed=0x15) per-device in the Display Class registry
-    so stock, signed Windows NVIDIA drivers accept pre-boot unlocked 80 GiB / Full SM / Gen4 cards
-    without binary patching or Test Signing.
+    Safety checks included:
+      - Verifies gsp_tu10x.bin exists in DriverStore before setting EnableGpuFirmware=1
+        (prevents Code 43 on stripped/NVCleanstall driver installs).
+      - Exports timestamped .reg backups of every targeted key before writing.
+      - Checks Windows Fast Startup (HiberbootEnabled) and warns if enabled.
 
 .EXAMPLE
     .\configure_registry.ps1 -Status
     .\configure_registry.ps1 -Apply
     .\configure_registry.ps1 -Apply -MaxGen 3
-    .\configure_registry.ps1 -Apply -Include10GB
+    .\configure_registry.ps1 -Apply -DisableFastStartup
     .\configure_registry.ps1 -Revert
 #>
 param(
@@ -23,6 +24,8 @@ param(
     [ValidateSet(2, 3, 4)]
     [int]$MaxGen = 4,
     [switch]$Include10GB,
+    [switch]$DisableFastStartup,
+    [switch]$ForceWithoutGspCheck,
     [switch]$Revert
 )
 
@@ -45,8 +48,22 @@ if ($TargetKeys.Count -eq 0) {
     exit 1
 }
 
+function Test-GspFirmwarePresent {
+    $store = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+    $bins = Get-ChildItem -Path $store -Filter 'gsp_tu10x.bin' -Recurse -ErrorAction SilentlyContinue
+    return ($null -ne $bins -and @($bins).Count -gt 0)
+}
+
+function Get-FastStartupState {
+    $sp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -ErrorAction SilentlyContinue
+    if ($null -ne $sp) { return [int]$sp.HiberbootEnabled }
+    return 0
+}
+
 function Show-Status {
-    Write-Host "Found $($TargetKeys.Count) CMP 170HX Windows device key(s):`n" -ForegroundColor Cyan
+    $gspFound = Test-GspFirmwarePresent
+    $fastBoot = Get-FastStartupState
+    Write-Host "Found $($TargetKeys.Count) CMP 170HX Windows device key(s) | gsp_tu10x.bin in DriverStore: $gspFound | FastStartup: $(if ($fastBoot -eq 1) { 'ENABLED (use Full Restart!)' } else { 'Disabled' })`n" -ForegroundColor Cyan
     foreach ($k in $TargetKeys) {
         $p = Get-ItemProperty $k.PSPath
         Write-Host "=== Key $($k.PSChildName) | $($p.DriverDesc) ($($p.MatchingDeviceId)) ===" -ForegroundColor Cyan
@@ -83,6 +100,15 @@ if ($Revert) {
     exit 0
 }
 
+if (-not $ForceWithoutGspCheck -and -not (Test-GspFirmwarePresent)) {
+    Write-Error "SAFETY ABORT: gsp_tu10x.bin was not found in System32\DriverStore\FileRepository! Install a full stock NVIDIA driver package (do not strip GSP firmware with NVCleanstall) before enabling EnableGpuFirmware=1."
+    exit 1
+}
+
+$backupDir = Join-Path $PSScriptRoot '..\..\backups'
+New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
 # Bitmask: 0x1 = Gen2, 0x4 = Gen3, 0x10 = Gen4
 $speedMask = switch ($MaxGen) {
     2 { 0x01 }
@@ -91,12 +117,24 @@ $speedMask = switch ($MaxGen) {
 }
 
 foreach ($k in $TargetKeys) {
+    $regKeyNative = "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\$($k.PSChildName)"
+    $bakFile = Join-Path $backupDir "cmp170hx-key-$($k.PSChildName)-$stamp.reg"
+    & reg.exe export $regKeyNative $bakFile /y | Out-Null
+    Write-Host "  [backup] Saved $bakFile" -ForegroundColor Gray
+
     Set-ItemProperty -Path $k.PSPath -Name 'EnableGpuFirmware' -Value 1 -Type DWord
     Set-ItemProperty -Path $k.PSPath -Name 'RmForceEnableGen2' -Value 1 -Type DWord
     Set-ItemProperty -Path $k.PSPath -Name 'RMPcieLinkSpeed'   -Value $speedMask -Type DWord
     Write-Host ("  [+] {0}: EnableGpuFirmware=1, RmForceEnableGen2=1, RMPcieLinkSpeed=0x{1:X} (up to Gen{2})" -f $k.PSChildName, $speedMask, $MaxGen) -ForegroundColor Green
 }
 
+if ($DisableFastStartup) {
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name 'HiberbootEnabled' -Value 0 -Type DWord
+    Write-Host "  [+] Disabled Windows Fast Startup (HiberbootEnabled=0) so Shutdown performs a true cold UEFI boot." -ForegroundColor Green
+} elseif ((Get-FastStartupState) -eq 1) {
+    Write-Warning "Windows Fast Startup (HiberbootEnabled=1) is currently ON. Always use 'Restart' (not 'Shut down') or pass -DisableFastStartup so UEFI pre-boot runs on power-on."
+}
+
 Show-Status
-Write-Host "`nIMPORTANT: Perform a FULL RESTART (Start -> Restart; avoid Fast Startup / Hibernate) to apply." -ForegroundColor Cyan
+Write-Host "`nIMPORTANT: Perform a FULL RESTART (Start -> Restart) to apply." -ForegroundColor Cyan
 Write-Host "To revert at any time: .\configure_registry.ps1 -Revert" -ForegroundColor Gray
